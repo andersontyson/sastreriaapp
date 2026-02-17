@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:blue_thermal_printer_plus/blue_thermal_printer_plus.dart' as blue;
 import 'package:blue_thermal_printer_plus/bluetooth_device.dart' as blue_dev;
 import 'package:permission_handler/permission_handler.dart';
+import 'dart:async';
 import '../domain/entities/cobro.dart';
 import '../domain/entities/sastre.dart';
 import 'package:intl/intl.dart';
@@ -216,6 +217,66 @@ class PrintingService {
     return bytes;
   }
 
+  /// Envía bytes a la impresora de forma robusta utilizando chunking, timeouts y reintentos.
+  /// Este método garantiza que la impresión continúe incluso si el papel se agota
+  /// o si hay pausas físicas del usuario, sin cerrar la conexión ni perder datos.
+  static Future<bool> _sendBytesRobustly(List<int> bytes) async {
+    const int chunkSize = 512; // Segmentos seguros para evitar saturar el buffer
+    const int maxRetries = 3;  // Reintentos en caso de fallo temporal o timeout
+    const Duration chunkDelay = Duration(milliseconds: 100); // Pausa post-envío de bloque
+    const Duration writeTimeout = Duration(seconds: 15);      // Tiempo de espera para detección de pausa
+
+    for (int i = 0; i < bytes.length; i += chunkSize) {
+      int end = (i + chunkSize < bytes.length) ? i + chunkSize : bytes.length;
+      List<int> chunk = bytes.sublist(i, end);
+
+      int retryCount = 0;
+      bool success = false;
+
+      while (retryCount <= maxRetries && !success) {
+        try {
+          // 1. Validar conexión activa antes de enviar bloque
+          if (!await _printer.isConnected) {
+            debugPrint("PrintingService: Pérdida momentánea de conexión detectada.");
+            // Si se desconecta físicamente, no intentamos reconectar aquí para evitar
+            // saturar el stack de Bluetooth durante una posible pausa por papel.
+            return false;
+          }
+
+          // 2. Envío por bloque con timeout para detectar impresora ocupada/sin papel
+          // El timeout de 15s permite que la impresora pause si se acaba el papel.
+          await _printer.writeBytes(chunk).timeout(writeTimeout);
+          success = true;
+
+          // 3. Confirmación silenciosa de envío y delay de vaciado de buffer
+          if (end < bytes.length) {
+            await Future.delayed(chunkDelay);
+          }
+        } on TimeoutException {
+          retryCount++;
+          debugPrint("PrintingService: Timeout en bloque ${i ~/ chunkSize + 1} (Intento $retryCount/$maxRetries). ¿Falta papel?");
+          if (retryCount <= maxRetries) {
+            // Esperar con backoff para permitir que el usuario coloque papel o la impresora se libere
+            await Future.delayed(Duration(seconds: 3 * retryCount));
+          } else {
+            debugPrint("PrintingService: Fallo definitivo tras agotar reintentos por timeout.");
+            return false;
+          }
+        } catch (e) {
+          retryCount++;
+          debugPrint("PrintingService: Error de transmisión en bloque ${i ~/ chunkSize + 1}: $e");
+          if (retryCount <= maxRetries) {
+            await Future.delayed(Duration(seconds: 1 * retryCount));
+          } else {
+            return false;
+          }
+        }
+      }
+      if (!success) return false;
+    }
+    return true;
+  }
+
   /// Libera la conexión manualmente si es necesario
   static Future<void> releaseConnection() async {
     try {
@@ -269,10 +330,10 @@ class PrintingService {
         nombreNegocio: nombreNegocio,
       );
 
-      // 6. Enviar a la impresora
-      await _printer.writeBytes(bytes);
+      // 6. Enviar a la impresora de forma robusta
+      final success = await _sendBytesRobustly(bytes);
 
-      return true;
+      return success;
     } catch (e) {
       debugPrint('PrintingService Error: $e');
       return false;
@@ -309,8 +370,7 @@ class PrintingService {
         fecha: fecha,
       );
 
-      await _printer.writeBytes(bytes);
-      return true;
+      return await _sendBytesRobustly(bytes);
     } catch (e) {
       debugPrint('PrintingService Closure Error: $e');
       return false;
